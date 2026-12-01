@@ -911,6 +911,27 @@ mod tests {
     }
 
     #[test]
+    fn signatures_match_an_independent_ed25519_implementation() {
+        // Made outside this crate (Python `cryptography`, RFC 8032 Ed25519) over
+        // CONTEXT + manifest, so a feed signed before a dependency upgrade (such
+        // as ed25519-dalek 2 to 3) still verifies, and signing is unchanged.
+        const SEED: &str = "/18p6KXwx4H1nsYVa7YI07vFysLwEjvlVvdD3ehIAHM=";
+        const PUBLIC: &str = "W+S8TIJhQGy9jZczC7wuJn+rC802kWY2E+mhTX7obHw=";
+        const SIGNATURE: &str = "V4Wm9c/NsbqZDZJ+IsRn8eJdmQpR7qlhSYTFMxpCJ2MwxtmCCGmkq1DCtXbFNyuLZ7vwYVwgE+FNSmBriZOECg==";
+        let manifest = br#"{"version":"1.2.3","files":[]}"#;
+        assert_eq!(sign(SEED, manifest).unwrap(), SIGNATURE);
+        verify(PUBLIC, manifest, SIGNATURE.as_bytes()).unwrap();
+        assert!(
+            verify(
+                PUBLIC,
+                br#"{"version":"1.2.4","files":[]}"#,
+                SIGNATURE.as_bytes()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn a_manifest_of_another_id_is_taken_plain_http_is_refused() {
         // An app moving to a new id: the signature binds, not the id.
         let other = manifest("2.0.0", "https://x.dev/a.tar.gz");
