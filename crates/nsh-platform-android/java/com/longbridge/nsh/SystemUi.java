@@ -145,6 +145,8 @@ final class SystemUi {
             }
         });
         AlertDialog shown = b.create();
+        // Once its window shows: a focus requested before then is lost.
+        if (field == null && !sheet) shown.setOnShowListener(d -> focusDefaultButton(shown, styles));
         if (field != null && shown.getWindow() != null) {
             // The field has the focus as it shows: bring the keyboard up with it.
             shown.getWindow().setSoftInputMode(
@@ -168,6 +170,29 @@ final class SystemUi {
             }
         }
         if (field != null) followTextField(shown, field, styles, required);
+    }
+
+    /**
+     * Gives a remote's first OK a button. Android focuses none of an alert's
+     * buttons by itself: with keys, the first press only moves focus into the
+     * button bar. The last default button gets focus, or a cancel button when
+     * none is default, so that OK never confirms a destructive action unasked.
+     * Buttons are not focusable in touch mode, so this changes nothing there.
+     */
+    private static void focusDefaultButton(AlertDialog shown, int[] styles) {
+        int n = styles.length;
+        int chosen = -1;
+        for (int i = n - 1; i >= Math.max(0, n - 3) && chosen < 0; i--) {
+            if (styles[i] == 0) chosen = i;
+        }
+        for (int i = n - 1; i >= Math.max(0, n - 3) && chosen < 0; i--) {
+            if (styles[i] == 1) chosen = i;
+        }
+        if (chosen < 0) return;
+        // The last button is positive, the one before negative, the one before that neutral.
+        int[] which = {AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL};
+        android.widget.Button button = shown.getButton(which[n - 1 - chosen]);
+        if (button != null) button.requestFocus();
     }
 
     /**
