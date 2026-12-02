@@ -1312,6 +1312,13 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("modifiers", modifiers_object(cx, &event.modifiers)?)?;
             obj.set("repeat", event.repeat)?;
             obj.set("defaultPrevented", event.default_prevented)?;
+            if let Some(ms) = event.event_time_ms {
+                obj.set("eventTimeMs", ms as f64)?;
+            }
+            if let Some(ms) = event.down_time_ms {
+                obj.set("downTimeMs", ms as f64)?;
+            }
+            obj.set("cancelled", event.cancelled)?;
         }
         EventPayload::Wheel(e) => {
             obj.set("position", point_object(cx, e.position)?)?;

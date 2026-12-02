@@ -548,6 +548,12 @@ export interface KeyEvent {
   repeat: boolean;
   /** The mounted `captureKeys` policy decided this transition: the platform runs no native default and types no text. It is this transition's decision, observed as the DOM's `defaultPrevented` is; a listener cannot veto handling after the fact. */
   defaultPrevented: boolean;
+  /** Monotonic source timestamp of this transition in milliseconds, when the platform supplies one. */
+  eventTimeMs?: number;
+  /** Monotonic source timestamp in milliseconds when the physical press began, when the platform supplies one. */
+  downTimeMs?: number;
+  /** Whether a `KeyUp` was cancelled (e.g. system gesture or window focus loss) rather than completed. */
+  cancelled: boolean;
 }
 
 /** Where the core placed an overlay: the payload of `onPosition`. */

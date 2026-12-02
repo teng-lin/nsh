@@ -297,8 +297,8 @@ final class Native {
      * view or an ancestor hears raw keys. No capture rule or listener builds no raw event.
      */
     static native boolean keyDown(long handle, int keyCode, int unicode, int text, int meta, int scanCode,
-            boolean repeat, boolean editing, int focusedId, int windowId, boolean control,
-            boolean defaultPrevented, boolean raw);
+            long downTime, long eventTime, boolean repeat, boolean editing, int focusedId, int windowId,
+            boolean control, boolean defaultPrevented, boolean raw);
 
     /**
      * A hardware key went up: whether its release is consumed (the app's shortcuts held it, or a
@@ -307,7 +307,7 @@ final class Native {
      * shortcut's release is still observed where the focus listens now.
      */
     static native boolean keyUp(long handle, int keyCode, int unicode, int text, int meta, int scanCode,
-            int focusedId, boolean defaultPrevented, boolean raw);
+            long downTime, long eventTime, int focusedId, boolean defaultPrevented, boolean raw);
 
     /**
      * A key with Control came as a shortcut first: whether the app's shortcuts take it. No raw
@@ -316,8 +316,13 @@ final class Native {
     static native boolean keyShortcut(long handle, int keyCode, int unicode, int meta, int windowId,
             boolean control, boolean repeat, boolean editing);
 
-    /** A key's release was cancelled: forget it without a {@code KeyUp}; whether its press was taken. */
-    static native boolean keyCancel(long handle, int keyCode);
+    /**
+     * A key's release was cancelled ({@code FLAG_CANCELED}): forgets shortcut state and reports a
+     * cancelled {@code KeyUp} so listeners can drop any pending hold without synthesizing a tap;
+     * returns whether its press was taken.
+     */
+    static native boolean keyCancel(long handle, int keyCode, int unicode, int text, int meta, int scanCode,
+            long downTime, long eventTime, int focusedId, boolean defaultPrevented, boolean raw);
 
     /** The window lost the focus or the app went away: no held key has a release any more. */
     static native void keyReset(long handle);

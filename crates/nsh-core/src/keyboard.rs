@@ -57,6 +57,18 @@ pub struct KeyEvent {
     /// is, not a veto a listener can cast: the UI thread does not wait for
     /// engine-thread JS or Rust callbacks, which are told after the fact.
     pub default_prevented: bool,
+    /// Monotonic source timestamp of this transition in milliseconds, when the
+    /// platform supplies one (Android's `KeyEvent.getEventTime()`). Kept
+    /// separate from the app's own clock; `None` when unavailable.
+    pub event_time_ms: Option<u64>,
+    /// Monotonic source timestamp in milliseconds when the physical press
+    /// began, when the platform supplies one (Android's
+    /// `KeyEvent.getDownTime()`). `None` when unavailable.
+    pub down_time_ms: Option<u64>,
+    /// Whether a `KeyUp` was cancelled rather than completed (Android's
+    /// `KeyEvent.FLAG_CANCELED`, or a held key invalidated when the window
+    /// lost focus or reset). Always `false` on `KeyDown`.
+    pub cancelled: bool,
 }
 
 impl Default for KeyEvent {
@@ -68,6 +80,9 @@ impl Default for KeyEvent {
             modifiers: Modifiers::default(),
             repeat: false,
             default_prevented: false,
+            event_time_ms: None,
+            down_time_ms: None,
+            cancelled: false,
         }
     }
 }
@@ -140,6 +155,9 @@ mod tests {
         assert_eq!(event.code.as_str(), "");
         assert_eq!(event.modifiers, Modifiers::default());
         assert!(!event.repeat && !event.default_prevented);
+        assert_eq!(event.event_time_ms, None);
+        assert_eq!(event.down_time_ms, None);
+        assert!(!event.cancelled);
     }
 
     #[test]

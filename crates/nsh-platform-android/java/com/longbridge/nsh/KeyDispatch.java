@@ -279,20 +279,25 @@ final class KeyDispatch {
         int unicode = e.getUnicodeChar(0);
         int text = sourceText(e);
         int scan = e.getScanCode();
+        long downTime = e.getDownTime();
+        long eventTime = e.getEventTime();
         if (e.getAction() == KeyEvent.ACTION_UP) {
-            if (e.isCanceled()) return Native.keyCancel(mounter.handle(), code);
-            // The release uses the current focus, listeners and capture
-            // rules, not what its down happened to do.
             boolean raw = node > 0 && mounter.keyListens(node, fallback);
             boolean prevented = raw && mounter.keyCaptured(node, fallback, e);
-            return Native.keyUp(mounter.handle(), code, unicode, text, meta, scan, node,
-                    prevented, raw);
+            if (e.isCanceled()) {
+                return Native.keyCancel(mounter.handle(), code, unicode, text, meta, scan,
+                        downTime, eventTime, node, prevented, raw);
+            }
+            // The release uses the current focus, listeners and capture
+            // rules, not what its down happened to do.
+            return Native.keyUp(mounter.handle(), code, unicode, text, meta, scan,
+                    downTime, eventTime, node, prevented, raw);
         }
         boolean raw = node > 0 && mounter.keyListens(node, fallback);
         boolean prevented = raw && mounter.keyCaptured(node, fallback, e);
         return Native.keyDown(mounter.handle(), code, unicode, text, meta, scan,
-                e.getRepeatCount() > 0, editing, node, fallback, mounter.control(node),
-                prevented, raw);
+                downTime, eventTime, e.getRepeatCount() > 0, editing, node, fallback,
+                mounter.control(node), prevented, raw);
     }
 
     /** Plain Tab or Shift+Tab: the app's focus traversal, not Ctrl/Alt/Meta + Tab. */
