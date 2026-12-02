@@ -296,6 +296,38 @@ enum Pumped {
     Exited,
 }
 
+/// How [`Headless::pump_until`] treats a manual clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PumpClock {
+    /// Leaves a manual clock at its current time: runs due work and
+    /// requested frames at that time without advancing it, and leaves
+    /// native animation frames due later pending.
+    Fixed,
+    /// On a manual clock, advances app time by one display frame (at most
+    /// the given remaining app-time budget) per call; on the system clock,
+    /// or when the budget is zero, behaves like [`PumpClock::Fixed`].
+    Advance(Duration),
+}
+
+/// What [`Headless::pump_until`] or [`Headless::catch_up_until`] observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PumpStatus {
+    /// One or more batches were applied (or a manual-clock frame ran)
+    /// before the deadline.
+    Progressed,
+    /// The real-time deadline passed with nothing more to apply.
+    TimedOut,
+    /// The app exited; no further batches will arrive.
+    Exited,
+}
+
+/// Outcome of a deadline-bounded engine acknowledgment.
+enum Ack {
+    Ok,
+    Timeout,
+    Disconnected,
+}
+
 /// How soon a press follows the last on the same view to count as its next
 /// click: the platforms' default double-click time.
 const CLICK_INTERVAL: Duration = Duration::from_millis(500);
@@ -592,6 +624,34 @@ impl Headless {
         // to move would wait for good.
         if let Err(crossbeam_channel::RecvTimeoutError::Disconnected) = rx.recv_timeout(MAX_IDLE) {
             panic!("the engine stopped (its thread panicked?): the manual clock cannot move");
+        }
+    }
+
+    /// Moves the manual clock by `by` and waits until the engine
+    /// acknowledges it, or until `deadline` passes.
+    fn advance_until(&self, by: Duration, deadline: Instant) -> Ack {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.engine.control().advance_clock(by, move || {
+            let _ = tx.send(());
+        });
+        match rx.recv_deadline(deadline) {
+            Ok(()) => Ack::Ok,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ack::Timeout,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Ack::Disconnected,
+        }
+    }
+
+    /// Has the engine run everything sent to it and due now, waiting until
+    /// `deadline` at most.
+    fn flush_until(&self, deadline: Instant) -> Ack {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.engine.control().flush(move |_| {
+            let _ = tx.send(());
+        });
+        match rx.recv_deadline(deadline) {
+            Ok(()) => Ack::Ok,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ack::Timeout,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Ack::Disconnected,
         }
     }
 
@@ -920,6 +980,17 @@ impl Headless {
     pub fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
         self.pick(files)?;
         self.done()
+    }
+
+    /// Answers the oldest pick not answered yet with `files` without
+    /// entering the settling loop (and without advancing a manual clock).
+    /// Use inside a deadline-bounded pump loop such as
+    /// [`Headless::pump_until`].
+    pub fn dispatch_pick(
+        &mut self,
+        files: Vec<nsh_core::picker::PickedFile>,
+    ) -> Result<(), String> {
+        self.pick(files)
     }
 
     /// Answers the oldest pick not answered yet.
@@ -1332,6 +1403,313 @@ impl Headless {
         }
         self.animator.tick();
         self.report_finished();
+    }
+
+    /// Applies queued batches without waiting, stopping once `deadline`
+    /// passes or the app exits. Returns whether any batch was applied.
+    fn drain_until(&mut self, deadline: Instant) -> bool {
+        let mut any = false;
+        while !self.exited && Instant::now() < deadline {
+            match self.batches.try_recv() {
+                Ok(batch) => {
+                    self.apply(&batch);
+                    any = true;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.exited = true;
+                    break;
+                }
+            }
+        }
+        self.animator.tick();
+        self.report_finished();
+        any
+    }
+
+    /// Applies queued batches without waiting, stopping if `deadline`
+    /// passes, and reports app errors or exit.
+    pub fn catch_up_until(&mut self, deadline: Instant) -> Result<PumpStatus, String> {
+        self.check()?;
+        if self.exited {
+            return Ok(PumpStatus::Exited);
+        }
+        let drained = self.drain_until(deadline);
+        self.check()?;
+        if self.exited {
+            return Ok(PumpStatus::Exited);
+        }
+        Ok(if drained {
+            PumpStatus::Progressed
+        } else {
+            PumpStatus::TimedOut
+        })
+    }
+
+    /// Pumps the app up to real-time `deadline` under `clock`, reporting app
+    /// errors and exit immediately.
+    ///
+    /// One real-time `deadline` bounds batch draining, engine
+    /// acknowledgments, and waiting. In [`PumpClock::Fixed`] mode on a
+    /// manual clock, due work and requested frames run at the current app
+    /// time without advancing the clock, and native animation frames due
+    /// later stay pending. In [`PumpClock::Advance`] mode on a manual clock,
+    /// app time advances by at most one display frame (and at most the
+    /// remaining app-time budget) per call.
+    pub fn pump_until(
+        &mut self,
+        deadline: Instant,
+        clock: PumpClock,
+    ) -> Result<PumpStatus, String> {
+        self.check()?;
+        if self.exited {
+            return Ok(PumpStatus::Exited);
+        }
+        if self.drain_until(deadline) {
+            self.check()?;
+            return Ok(if self.exited {
+                PumpStatus::Exited
+            } else {
+                PumpStatus::Progressed
+            });
+        }
+        self.check()?;
+        if self.exited {
+            return Ok(PumpStatus::Exited);
+        }
+        if Instant::now() >= deadline {
+            return Ok(PumpStatus::TimedOut);
+        }
+
+        if self.clock.is_manual() {
+            match clock {
+                PumpClock::Advance(budget) if !budget.is_zero() => {
+                    let by = budget.min(FRAME);
+                    match self.advance_until(by, deadline) {
+                        Ack::Ok => {}
+                        Ack::Timeout => {
+                            self.check()?;
+                            return Ok(if self.exited {
+                                PumpStatus::Exited
+                            } else {
+                                PumpStatus::TimedOut
+                            });
+                        }
+                        Ack::Disconnected => {
+                            self.exited = true;
+                            self.check()?;
+                            return Ok(PumpStatus::Exited);
+                        }
+                    }
+                    if self
+                        .wanted
+                        .as_ref()
+                        .is_some_and(|w| w.swap(false, Ordering::Relaxed))
+                    {
+                        self.engine.control().frame();
+                        match self.advance_until(Duration::ZERO, deadline) {
+                            Ack::Ok => {}
+                            Ack::Timeout => {
+                                self.check()?;
+                                return Ok(if self.exited {
+                                    PumpStatus::Exited
+                                } else {
+                                    PumpStatus::TimedOut
+                                });
+                            }
+                            Ack::Disconnected => {
+                                self.exited = true;
+                                self.check()?;
+                                return Ok(PumpStatus::Exited);
+                            }
+                        }
+                    }
+                    self.animator.tick();
+                    self.report_finished();
+                    if self.drain_until(deadline) {
+                        self.check()?;
+                        return Ok(if self.exited {
+                            PumpStatus::Exited
+                        } else {
+                            PumpStatus::Progressed
+                        });
+                    }
+                    self.check()?;
+                    if self.exited {
+                        return Ok(PumpStatus::Exited);
+                    }
+                    let look = deadline.min(Instant::now() + FRAME_LOOK);
+                    let timeout = look.saturating_duration_since(Instant::now());
+                    crossbeam_channel::select_biased! {
+                        recv(self.errors) -> error => {
+                            if let Ok(error) = error {
+                                self.seen.push(error);
+                            }
+                        }
+                        recv(self.batches) -> batch => match batch {
+                            Ok(batch) => self.apply(&batch),
+                            Err(_) => self.exited = true,
+                        },
+                        default(timeout) => {}
+                    }
+                    self.check()?;
+                    return Ok(if self.exited {
+                        PumpStatus::Exited
+                    } else {
+                        PumpStatus::Progressed
+                    });
+                }
+                PumpClock::Fixed | PumpClock::Advance(_) => {
+                    if self
+                        .wanted
+                        .as_ref()
+                        .is_some_and(|w| w.swap(false, Ordering::Relaxed))
+                    {
+                        self.engine.control().frame();
+                    }
+                    match self.flush_until(deadline) {
+                        Ack::Ok => {}
+                        Ack::Timeout => {
+                            self.check()?;
+                            return Ok(if self.exited {
+                                PumpStatus::Exited
+                            } else {
+                                PumpStatus::TimedOut
+                            });
+                        }
+                        Ack::Disconnected => {
+                            self.exited = true;
+                            self.check()?;
+                            return Ok(PumpStatus::Exited);
+                        }
+                    }
+                    if self.drain_until(deadline) {
+                        self.check()?;
+                        return Ok(if self.exited {
+                            PumpStatus::Exited
+                        } else {
+                            PumpStatus::Progressed
+                        });
+                    }
+                    self.check()?;
+                    if self.exited {
+                        return Ok(PumpStatus::Exited);
+                    }
+                    let timeout = deadline.saturating_duration_since(Instant::now());
+                    crossbeam_channel::select_biased! {
+                        recv(self.errors) -> error => {
+                            if let Ok(error) = error {
+                                self.seen.push(error);
+                            }
+                            self.check()?;
+                            return Ok(if self.exited {
+                                PumpStatus::Exited
+                            } else {
+                                PumpStatus::Progressed
+                            });
+                        }
+                        recv(self.batches) -> batch => match batch {
+                            Ok(batch) => {
+                                self.apply(&batch);
+                                self.check()?;
+                                return Ok(if self.exited {
+                                    PumpStatus::Exited
+                                } else {
+                                    PumpStatus::Progressed
+                                });
+                            }
+                            Err(_) => {
+                                self.exited = true;
+                                self.check()?;
+                                return Ok(PumpStatus::Exited);
+                            }
+                        },
+                        default(timeout) => {}
+                    }
+                    self.animator.tick();
+                    self.report_finished();
+                    self.check()?;
+                    return Ok(if self.exited {
+                        PumpStatus::Exited
+                    } else {
+                        PumpStatus::TimedOut
+                    });
+                }
+            }
+        }
+
+        // System clock: flush queued/due work, then wait for the next batch,
+        // error, or native animation frame until `deadline`.
+        match self.flush_until(deadline) {
+            Ack::Ok => {}
+            Ack::Timeout => {
+                self.check()?;
+                return Ok(if self.exited {
+                    PumpStatus::Exited
+                } else {
+                    PumpStatus::TimedOut
+                });
+            }
+            Ack::Disconnected => {
+                self.exited = true;
+                self.check()?;
+                return Ok(PumpStatus::Exited);
+            }
+        }
+        if self.drain_until(deadline) {
+            self.check()?;
+            return Ok(if self.exited {
+                PumpStatus::Exited
+            } else {
+                PumpStatus::Progressed
+            });
+        }
+        loop {
+            self.check()?;
+            if self.exited {
+                return Ok(PumpStatus::Exited);
+            }
+            let wake = self
+                .animator
+                .next_frame()
+                .map_or(deadline, |frame| frame.min(deadline));
+            let timeout = wake.saturating_duration_since(Instant::now());
+            crossbeam_channel::select_biased! {
+                recv(self.errors) -> error => {
+                    if let Ok(error) = error {
+                        self.seen.push(error);
+                    }
+                    self.check()?;
+                }
+                recv(self.batches) -> batch => match batch {
+                    Ok(batch) => {
+                        self.apply(&batch);
+                        self.check()?;
+                        return Ok(if self.exited {
+                            PumpStatus::Exited
+                        } else {
+                            PumpStatus::Progressed
+                        });
+                    }
+                    Err(_) => {
+                        self.exited = true;
+                        self.check()?;
+                        return Ok(PumpStatus::Exited);
+                    }
+                },
+                default(timeout) => {}
+            }
+            self.animator.tick();
+            self.report_finished();
+            if Instant::now() >= deadline {
+                self.check()?;
+                return Ok(if self.exited {
+                    PumpStatus::Exited
+                } else {
+                    PumpStatus::TimedOut
+                });
+            }
+        }
     }
 
     /// Applies the next batch, waiting until `deadline` at most, while the
@@ -6337,5 +6715,195 @@ mod tests {
         app.press_key("escape").unwrap();
         app.wait_for("cancel while held true").unwrap();
         app.wait_for("held false").unwrap();
+    }
+
+    #[component]
+    fn FrameAndAnimation() -> impl IntoElement {
+        let frames = signal(0u32);
+        let anim_done = signal(false);
+        let progress = animated_value(0.0);
+        let picked = signal(String::from("none"));
+        view()
+            .child(text(move || format!("frames {}", frames.get())))
+            .child(text(move || format!("anim {}", anim_done.get())))
+            .child(text(move || format!("picked {}", picked.get())))
+            .child(text("RequestFrame").on_press(move || {
+                // Defer the frame request past the press's own settle turn so
+                // it stays pending until the outside pump runs.
+                spawn(async move {
+                    nsh_core::prelude::next_frame().await;
+                    frames.update(|n| *n += 1);
+                });
+            }))
+            .child(text("StartAnim").on_press(move || {
+                let end = progress.timing(1.0, 200.0, Easing::Linear);
+                spawn(async move {
+                    let _ = end.await;
+                    anim_done.set(true);
+                });
+            }))
+            .child(text("PickFile").on_press(move || {
+                let answer = pick_files(nsh_core::picker::FilePickRequest::default());
+                spawn(async move {
+                    let files = answer.await;
+                    picked.set(format!("count:{}", files.len()));
+                });
+            }))
+            .child(text("ExitNow").on_press(move || {
+                nsh_core::element::exit_app();
+            }))
+            .child(view().w(px(10.0)).h(px(10.0)).bind_opacity(&progress))
+    }
+
+    #[test]
+    fn pump_until_fixed_runs_requested_frame_without_advancing_manual_clock() {
+        let mut config = EngineConfig::new(Root::of::<FrameAndAnimation>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let before = app.clock().now();
+        // Trigger a frame request directly on the engine after settle so the
+        // step's own settle does not consume it, then pump in Fixed mode.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        app.engine().control().flush(move |_| {
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+        app.wanted.as_ref().unwrap().store(true, Ordering::Relaxed);
+        let status = app
+            .pump_until(
+                Instant::now() + Duration::from_millis(200),
+                PumpClock::Fixed,
+            )
+            .unwrap();
+        assert_ne!(status, PumpStatus::Exited);
+        assert_eq!(
+            app.clock().now(),
+            before,
+            "Fixed mode must not advance clock"
+        );
+        assert!(
+            !app.wanted.as_ref().unwrap().load(Ordering::Relaxed),
+            "requested frame should be consumed at the current app time"
+        );
+    }
+
+    #[test]
+    fn pump_until_fixed_keeps_finite_animation_pending_until_advanced() {
+        let mut config = EngineConfig::new(Root::of::<FrameAndAnimation>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+
+        // Dispatch the StartAnim press directly without `settle()` so the
+        // 200 ms finite animation starts at the current manual clock time.
+        let id = app.screen().id("StartAnim").unwrap();
+        app.engine()
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+
+        let before = app.clock().now();
+        let deadline = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < deadline {
+            let slice = deadline.min(Instant::now() + Duration::from_millis(20));
+            let status = app.pump_until(slice, PumpClock::Fixed).unwrap();
+            assert_ne!(status, PumpStatus::Exited);
+        }
+        assert_eq!(
+            app.clock().now(),
+            before,
+            "Fixed mode must not advance a manual clock for a finishing animation"
+        );
+        assert!(
+            app.shows("anim false"),
+            "200 ms animation must stay pending at fixed app time"
+        );
+
+        // Advancing past 200 ms finishes the animation.
+        let advance_deadline = Instant::now() + Duration::from_secs(2);
+        let clock_end = app.clock().now() + Duration::from_millis(300);
+        while !app.shows("anim true") {
+            let left = clock_end.saturating_duration_since(app.clock().now());
+            assert!(!left.is_zero(), "animation should finish within 300 ms");
+            app.pump_until(advance_deadline, PumpClock::Advance(left))
+                .unwrap();
+        }
+        assert!(app.clock().now() > before);
+    }
+
+    #[test]
+    fn dispatch_pick_and_pump_until_fixed_do_not_advance_manual_clock() {
+        let mut config = EngineConfig::new(Root::of::<FrameAndAnimation>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.answer_picks_myself();
+        app.first_render().unwrap();
+
+        app.press("PickFile").unwrap();
+        assert!(app.pending_pick().is_some());
+        let before = app.clock().now();
+
+        app.dispatch_pick(vec![nsh_core::picker::PickedFile::new(
+            "a.m3u",
+            "audio/x-mpegurl",
+            nsh_core::ImageData::new(b"#EXTM3U\n".to_vec()),
+        )])
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !app.shows("picked count:1") {
+            assert!(Instant::now() < deadline, "pick answer never applied");
+            app.pump_until(
+                deadline.min(Instant::now() + Duration::from_millis(20)),
+                PumpClock::Fixed,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            app.clock().now(),
+            before,
+            "dispatch_pick + Fixed pump must not advance manual clock"
+        );
+        assert!(
+            app.dispatch_pick(Vec::new()).is_err(),
+            "dispatch_pick without a pending pick should fail"
+        );
+    }
+
+    #[test]
+    fn pump_until_reports_app_exit_promptly_in_fixed_and_advance_modes() {
+        for mode in [PumpClock::Fixed, PumpClock::Advance(Duration::from_secs(5))] {
+            let mut config = EngineConfig::new(Root::of::<FrameAndAnimation>());
+            config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.press("ExitNow").unwrap();
+
+            let started = Instant::now();
+            let status = app
+                .pump_until(Instant::now() + Duration::from_secs(5), mode)
+                .unwrap();
+            assert_eq!(status, PumpStatus::Exited, "mode {mode:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "mode {mode:?} should return immediately on exit"
+            );
+        }
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn pump_until_reports_app_errors() {
+        let app = nsh_engine::Bundle::source("throw new Error('pump boom')".into());
+        let mut app = Headless::start(EngineConfig::new(app)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut err = None;
+        while Instant::now() < deadline {
+            if let Err(e) = app.pump_until(deadline, PumpClock::Fixed) {
+                err = Some(e);
+                break;
+            }
+        }
+        let err = err.expect("expected app error from pump_until");
+        assert!(err.contains("pump boom"), "{err}");
     }
 }

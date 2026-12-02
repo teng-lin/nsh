@@ -68,9 +68,9 @@ use nsh_engine::{Bundle, EngineConfig};
 pub use self::headless::UreqNetwork;
 #[cfg(not(target_arch = "wasm32"))]
 pub use self::headless::{
-    AudioCall, Browser, DialogAnswer, DirectoryAssets, Headless, HistoryEntry, RecordingNetwork,
-    StubHandler, StubNetwork, StubReply, StubResponse, StubRoute, WAIT, default_answer,
-    print_batch, start,
+    AudioCall, Browser, DialogAnswer, DirectoryAssets, Headless, HistoryEntry, PumpClock,
+    PumpStatus, RecordingNetwork, StubHandler, StubNetwork, StubReply, StubResponse, StubRoute,
+    WAIT, default_answer, print_batch, start,
 };
 #[cfg(feature = "js")]
 #[allow(deprecated)]
