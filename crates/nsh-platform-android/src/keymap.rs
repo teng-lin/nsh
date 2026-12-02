@@ -138,6 +138,9 @@ pub(crate) struct KeymapState {
     table: Option<Arc<Keymap>>,
     /// Key codes whose press the table consumed.
     held: Vec<i32>,
+    /// Raw keys currently down, so focus loss (`keyReset`) can send a
+    /// cancelled `KeyUp` for each without synthesizing a tap.
+    raw_held: Vec<(i32, NodeId, KeyEvent)>,
 }
 
 impl KeymapState {
@@ -152,10 +155,37 @@ impl KeymapState {
     }
 
     /// Forgets the keys held (the window lost the focus, the view went
-    /// away, or the app restarted): their releases are no press of a key
-    /// any more.
-    pub(crate) fn reset_keys(&mut self) {
+    /// away, or the app restarted): returns the raw keys that were still down
+    /// so callers can dispatch cancelled `KeyUp` events for them.
+    pub(crate) fn reset_keys(&mut self) -> Vec<(NodeId, KeyEvent)> {
         self.held.clear();
+        self.raw_held
+            .drain(..)
+            .map(|(_, node, mut event)| {
+                event.repeat = false;
+                event.cancelled = true;
+                (node, event)
+            })
+            .collect()
+    }
+
+    /// Records that a raw `KeyDown` was dispatched to `node`.
+    fn note_raw_down(&mut self, code: i32, node: NodeId, event: KeyEvent) {
+        if let Some(entry) = self.raw_held.iter_mut().find(|(c, _, _)| *c == code) {
+            entry.1 = node;
+            entry.2 = event;
+        } else {
+            self.raw_held.push((code, node, event));
+        }
+    }
+
+    /// Removes `code` from `raw_held`, returning the node that received its
+    /// `KeyDown`, if any.
+    fn take_raw(&mut self, code: i32) -> Option<NodeId> {
+        self.raw_held
+            .iter()
+            .position(|(c, _, _)| *c == code)
+            .map(|i| self.raw_held.remove(i).1)
     }
 
     /// Records that the table consumed key `code`.
@@ -166,13 +196,16 @@ impl KeymapState {
     /// Removes key `code` from the held keys: `true` when the table
     /// consumed its press (then its release is consumed too).
     fn release(&mut self, code: i32) -> bool {
+        self.take_raw(code);
         remove(&mut self.held, code)
     }
 
-    /// Forgets key `code` without reporting a release: `true` when its
-    /// press was consumed.
-    fn cancel(&mut self, code: i32) -> bool {
-        remove(&mut self.held, code)
+    /// Forgets key `code` on a cancelled release: returns `(consumed, raw_node)`
+    /// where `consumed` is `true` when its press was consumed by a shortcut and
+    /// `raw_node` is the node that saw its raw `KeyDown`, if any.
+    fn cancel(&mut self, code: i32) -> (bool, Option<NodeId>) {
+        let raw_node = self.take_raw(code);
+        (remove(&mut self.held, code), raw_node)
     }
 }
 
@@ -269,6 +302,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
     text: jint,
     meta: jint,
     scan_code: jint,
+    down_time: jlong,
+    event_time: jlong,
     repeat: jboolean,
     editing: jboolean,
     focused: jint,
@@ -296,12 +331,24 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
         return JNI_FALSE;
     }
     let prevented = default_prevented != 0;
-    let event = key_event(code, unicode, text, meta, scan_code, repeat != 0, prevented);
-    host.dispatch(
-        focused as NodeId,
-        EventKind::KeyDown,
-        EventPayload::Key(event),
+    let event = key_event_timed(
+        code,
+        unicode,
+        text,
+        meta,
+        scan_code,
+        repeat != 0,
+        prevented,
+        source_ms(down_time),
+        source_ms(event_time),
+        false,
     );
+    let node = focused as NodeId;
+    host.keymap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_raw_down(code, node, event.clone());
+    host.dispatch(node, EventKind::KeyDown, EventPayload::Key(event));
     if prevented { JNI_TRUE } else { JNI_FALSE }
 }
 
@@ -321,6 +368,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
     text: jint,
     meta: jint,
     scan_code: jint,
+    down_time: jlong,
+    event_time: jlong,
     focused: jint,
     default_prevented: jboolean,
     raw: jboolean,
@@ -333,7 +382,18 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
     };
     let prevented = default_prevented != 0;
     if release_observed(raw != 0, focused) {
-        let event = key_event(code, unicode, text, meta, scan_code, false, prevented);
+        let event = key_event_timed(
+            code,
+            unicode,
+            text,
+            meta,
+            scan_code,
+            false,
+            prevented,
+            source_ms(down_time),
+            source_ms(event_time),
+            false,
+        );
         host.dispatch(
             focused as NodeId,
             EventKind::KeyUp,
@@ -347,27 +407,60 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
     }
 }
 
-/// A key's release was cancelled (the system took the gesture): forget it
-/// without reporting a `KeyUp`; `true` when its press was consumed.
+/// A key's release was cancelled (the system took the gesture): forget its
+/// shortcut state and dispatch a cancelled `KeyUp` so raw listeners can drop
+/// any pending hold without synthesizing a tap; `true` when its press was
+/// consumed.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_keyCancel(
     _: JNIEnv<'_>,
     _: JClass<'_>,
     handle: jlong,
     code: jint,
+    unicode: jint,
+    text: jint,
+    meta: jint,
+    scan_code: jint,
+    down_time: jlong,
+    event_time: jlong,
+    focused: jint,
+    default_prevented: jboolean,
+    raw: jboolean,
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
     let host = unsafe { crate::host::host(handle) };
-    let consumed = host
+    let (consumed, raw_node) = host
         .keymap
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .cancel(code);
+    let target = if release_observed(raw != 0, focused) {
+        Some(focused as NodeId)
+    } else {
+        raw_node
+    };
+    if let Some(node) = target {
+        let event = key_event_timed(
+            code,
+            unicode,
+            text,
+            meta,
+            scan_code,
+            false,
+            default_prevented != 0,
+            source_ms(down_time),
+            source_ms(event_time),
+            true,
+        );
+        host.dispatch(node, EventKind::KeyUp, EventPayload::Key(event));
+    }
     if consumed { JNI_TRUE } else { JNI_FALSE }
 }
 
 /// The window lost the focus or the app went away: no held key has a
-/// release any more.
+/// release any more. Any raw key still down receives a cancelled `KeyUp` so
+/// pending holds are invalidated without synthesizing a tap.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_keyReset(
     _: JNIEnv<'_>,
@@ -376,10 +469,14 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyReset(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { crate::host::host(handle) };
-    host.keymap
+    let cancelled = host
+        .keymap
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_keys();
+    for (node, event) in cancelled {
+        host.dispatch(node, EventKind::KeyUp, EventPayload::Key(event));
+    }
 }
 
 /// The user gave the surface input with a pointer (a press that focuses a
@@ -509,6 +606,12 @@ fn shortcut(
     found.consumed()
 }
 
+/// Converts an Android `KeyEvent` uptime-millis value (`jlong`) to an
+/// optional monotonic timestamp (`None` for negative/unset values).
+fn source_ms(value: jlong) -> Option<u64> {
+    u64::try_from(value).ok()
+}
+
 /// The shared [`KeyEvent`] of a press or release. Android's key code names
 /// the non-printing keys; `unicode` is the unshifted character the layout
 /// types on it (`KeyEvent.getUnicodeChar(0)`) and `text` the printable
@@ -517,6 +620,7 @@ fn shortcut(
 /// else the key code's DOM name, else `"Unidentified"`. `code` comes from
 /// `scan_code` alone (the kernel's evdev code), never from the key code.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn key_event(
     code: i32,
     unicode: i32,
@@ -525,6 +629,33 @@ pub(crate) fn key_event(
     scan_code: i32,
     repeat: bool,
     default_prevented: bool,
+) -> KeyEvent {
+    key_event_timed(
+        code,
+        unicode,
+        text,
+        meta,
+        scan_code,
+        repeat,
+        default_prevented,
+        None,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn key_event_timed(
+    code: i32,
+    unicode: i32,
+    text: i32,
+    meta: i32,
+    scan_code: i32,
+    repeat: bool,
+    default_prevented: bool,
+    down_time_ms: Option<u64>,
+    event_time_ms: Option<u64>,
+    cancelled: bool,
 ) -> KeyEvent {
     let character = printable(text).or_else(|| printable(unicode));
     let key = match character {
@@ -537,6 +668,9 @@ pub(crate) fn key_event(
     event.modifiers = modifiers(meta);
     event.repeat = repeat;
     event.default_prevented = default_prevented;
+    event.down_time_ms = down_time_ms;
+    event.event_time_ms = event_time_ms;
+    event.cancelled = cancelled;
     event
 }
 
@@ -956,14 +1090,34 @@ mod tests {
         assert!(!state.release(29));
         assert!(state.held.is_empty());
 
-        // A cancel reports what its press did without a `KeyUp`.
+        // A cancel reports what its press did and returns any tracked raw node.
         state.consume(31);
-        assert!(state.cancel(31));
+        assert_eq!(state.cancel(31), (true, None));
         assert!(!state.release(31));
 
+        let raw_down = key_event_timed(23, 0, 0, 0, 0, false, true, Some(500), Some(500), false);
+        assert_eq!(raw_down.down_time_ms, Some(500));
+        assert_eq!(raw_down.event_time_ms, Some(500));
+        assert!(!raw_down.cancelled);
+        assert_eq!(source_ms(-1), None);
+        assert_eq!(source_ms(0), Some(0));
+
+        state.note_raw_down(23, 7, raw_down);
+        assert_eq!(state.cancel(23), (false, Some(7)));
+        assert_eq!(state.cancel(23), (false, None));
+
+        // Resetting on focus loss emits cancelled releases for held raw keys.
+        let held_down = key_event_timed(23, 0, 0, 0, 0, true, true, Some(800), Some(850), false);
         state.consume(32);
-        state.reset_keys();
+        state.note_raw_down(23, 9, held_down);
+        let cancelled = state.reset_keys();
         assert!(state.held.is_empty());
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].0, 9);
+        assert!(cancelled[0].1.cancelled);
+        assert!(!cancelled[0].1.repeat);
+        assert_eq!(cancelled[0].1.down_time_ms, Some(800));
+        assert!(state.reset_keys().is_empty());
     }
 
     #[test]
