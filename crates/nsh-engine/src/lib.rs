@@ -1350,8 +1350,9 @@ enum Message {
         url: String,
         handled: bool,
     },
-    /// Moves a manual clock forward by this much, then calls back.
-    Advance(std::time::Duration, Box<dyn FnOnce() + Send>),
+    /// Moves a manual clock forward by this much, then calls back; unless
+    /// the sender withdrew it first ([`ClockAdvance::withdraw`]).
+    Advance(std::time::Duration, ClockAdvance, Box<dyn FnOnce() + Send>),
     /// Runs what is queued and due now, then calls back with whether the
     /// engine is idle ([`EngineControl::flush`]).
     Flush(Box<dyn FnOnce(bool) + Send>),
@@ -1387,6 +1388,55 @@ const MAX_LIST_ROUNDS: usize = 8;
 const PACED_BIND_OPS: usize = 150;
 /// See [`PACED_BIND_OPS`].
 const PACED_BIND_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// A move of a manual clock sent to the engine
+/// ([`EngineControl::advance_clock`]), which its sender can withdraw until
+/// the engine takes it up.
+///
+/// A driver that stops waiting for the move's acknowledgment withdraws it,
+/// so a stalled engine cannot move the clock later, during a step meant to
+/// hold it still. When the engine already took the move up, it cannot be
+/// stopped: the clock moves whenever the engine gets there.
+#[derive(Clone, Debug, Default)]
+pub struct ClockAdvance(Arc<std::sync::atomic::AtomicU8>);
+
+impl ClockAdvance {
+    /// Sent, not yet taken up.
+    const QUEUED: u8 = 0;
+    /// The engine took it up: the clock moves, or moved.
+    const TAKEN: u8 = 1;
+    /// Withdrawn before the engine took it up: the clock never moves for it.
+    const WITHDRAWN: u8 = 2;
+
+    /// Withdraws the move: true when the engine had not taken it up yet,
+    /// so it never moves the clock and its callback never runs; false when
+    /// the engine took it up (it moves, or moved, the clock).
+    pub fn withdraw(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        match self.0.compare_exchange(
+            Self::QUEUED,
+            Self::WITHDRAWN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == Self::WITHDRAWN,
+        }
+    }
+
+    /// The engine takes the move up: false when it was withdrawn.
+    fn take(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .compare_exchange(
+                Self::QUEUED,
+                Self::TAKEN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
 
 /// A cheap, cloneable handle for sending input to the engine from any thread.
 #[derive(Clone)]
@@ -1570,8 +1620,20 @@ impl EngineControl {
     /// clock's alarms (a response it holds back) go off on the way. Then
     /// `done` runs, after the batches of what ran were submitted. With the
     /// system's clock it only runs `done`.
-    pub fn advance_clock(&self, by: std::time::Duration, done: impl FnOnce() + Send + 'static) {
-        let _ = self.tx.send(Message::Advance(by, Box::new(done)));
+    ///
+    /// The returned [`ClockAdvance`] withdraws the move while the engine
+    /// has not taken it up yet (it is busy, or stalled): then neither the
+    /// clock moves nor `done` runs.
+    pub fn advance_clock(
+        &self,
+        by: std::time::Duration,
+        done: impl FnOnce() + Send + 'static,
+    ) -> ClockAdvance {
+        let request = ClockAdvance::default();
+        let _ = self
+            .tx
+            .send(Message::Advance(by, request.clone(), Box::new(done)));
+        request
     }
 
     /// Runs everything sent to the engine before it and everything due on
@@ -2583,7 +2645,12 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn handle(&mut self, message: Message, rx: &Receiver<Message>) -> bool {
         self.last_active = Instant::now();
         match message {
-            Message::Advance(by, done) => {
+            Message::Advance(by, request, done) => {
+                // A withdrawn move came too late for its sender: moving
+                // the clock now would move it under a later step.
+                if !request.take() {
+                    return true;
+                }
                 let running = self.advance(by, rx, self.clock.moves_with_frames());
                 done();
                 running

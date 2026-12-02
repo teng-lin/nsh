@@ -414,6 +414,13 @@ pub struct Headless {
     /// The app left (`process.exit`, `Command::ExitApp`): no more batches
     /// come, and waits end.
     exited: bool,
+    /// Why the manual clock can no longer be trusted: a move the engine
+    /// took up never finished, so it may still move the clock under a later
+    /// step. Every step fails from then on (`check`).
+    clock_lost: Option<String>,
+    /// How long a move of the manual clock the engine took up may outlast
+    /// its deadline before the clock is lost: [`MAX_IDLE`].
+    in_flight_grace: Duration,
     /// The surface's environment and size, as the platform last reported.
     environment: Environment,
     viewport: Size<Points>,
@@ -552,6 +559,8 @@ impl Headless {
             step: "open".to_owned(),
             applied: 0,
             exited: false,
+            clock_lost: None,
+            in_flight_grace: MAX_IDLE,
             environment,
             viewport,
             observer: None,
@@ -614,30 +623,51 @@ impl Headless {
     }
 
     /// Moves the manual clock by `by` and waits until the engine got
-    /// there (its batches sent).
-    fn advance(&self, by: Duration) {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        self.engine.control().advance_clock(by, move || {
-            let _ = tx.send(());
-        });
+    /// there (its batches sent), [`MAX_IDLE`] at most.
+    fn advance(&mut self, by: Duration) {
         // A gone engine never moves the clock: the steps that wait for it
         // to move would wait for good.
-        if let Err(crossbeam_channel::RecvTimeoutError::Disconnected) = rx.recv_timeout(MAX_IDLE) {
+        if let Ack::Disconnected = self.advance_until(by, Instant::now() + MAX_IDLE) {
             panic!("the engine stopped (its thread panicked?): the manual clock cannot move");
         }
     }
 
     /// Moves the manual clock by `by` and waits until the engine
     /// acknowledges it, or until `deadline` passes.
-    fn advance_until(&self, by: Duration, deadline: Instant) -> Ack {
+    ///
+    /// A move still unacknowledged at `deadline` never runs later: one
+    /// the engine has not taken up yet is withdrawn (the clock stays where
+    /// it is), and one it has taken up is waited for, [`MAX_IDLE`] at
+    /// most, so it cannot move the clock under a later step. A move that
+    /// outlasts even that leaves the clock untrusted, and every later step
+    /// fails (`clock_lost`).
+    fn advance_until(&mut self, by: Duration, deadline: Instant) -> Ack {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        self.engine.control().advance_clock(by, move || {
+        let request = self.engine.control().advance_clock(by, move || {
             let _ = tx.send(());
         });
         match rx.recv_deadline(deadline) {
-            Ok(()) => Ack::Ok,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ack::Timeout,
+            Ok(()) => return Ack::Ok,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Ack::Disconnected,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+        if request.withdraw() {
+            return Ack::Timeout;
+        }
+        // The engine is moving the clock: it gets there within this step.
+        match rx.recv_timeout(self.in_flight_grace) {
+            Ok(()) => Ack::Timeout,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Ack::Disconnected,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                self.clock_lost = Some(format!(
+                    "the engine took up a {} ms move of the manual clock and did not finish it \
+                     in {} ms: it may still move the clock under a later step, so this run \
+                     cannot go on",
+                    by.as_millis(),
+                    self.in_flight_grace.as_millis()
+                ));
+                Ack::Timeout
+            }
         }
     }
 
@@ -1891,6 +1921,9 @@ impl Headless {
     /// failure is the log's only), or with what it asked that only a real
     /// platform answers.
     fn check(&mut self) -> Result<(), String> {
+        if let Some(lost) = &self.clock_lost {
+            return Err(lost.clone());
+        }
         while let Ok(error) = self.errors.try_recv() {
             self.seen.push(error);
         }
@@ -6905,5 +6938,185 @@ mod tests {
         }
         let err = err.expect("expected app error from pump_until");
         assert!(err.contains("pump boom"), "{err}");
+    }
+
+    /// A gate a stalled engine waits at until the test opens it (30 s at
+    /// most, so a failing test cannot hang the run).
+    struct Gate {
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl Gate {
+        const fn new() -> Self {
+            Self {
+                open: std::sync::Mutex::new(false),
+                opened: std::sync::Condvar::new(),
+            }
+        }
+
+        fn wait(&self) {
+            let open = self.open.lock().unwrap();
+            let _ = self
+                .opened
+                .wait_timeout_while(open, Duration::from_secs(30), |open| !*open)
+                .unwrap();
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+
+        /// Opens the gate `after` from now, from another thread.
+        fn open_after(&'static self, after: Duration) -> std::thread::JoinHandle<()> {
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                self.open();
+            })
+        }
+    }
+
+    /// One gate per test that stalls the engine inside a move of the clock.
+    static STALLS: [Gate; 2] = [Gate::new(), Gate::new()];
+
+    /// "Stall <n>" starts a 5 ms timer that holds the engine at gate
+    /// [`STALLS`]`[n]`: the next move of the clock past it stalls midway.
+    #[component]
+    fn StallingTimer() -> impl IntoElement {
+        let mut root = view();
+        for (n, gate) in STALLS.iter().enumerate() {
+            root = root.child(text(format!("Stall {n}")).on_press(move || {
+                set_timeout(Duration::from_millis(5), move || gate.wait());
+            }));
+        }
+        root
+    }
+
+    /// Opens [`StallingTimer`] on a manual clock with stall `n`'s timer
+    /// started but not due: the next move of the clock stalls at its gate.
+    fn start_stalling(n: usize) -> Headless {
+        let mut config = EngineConfig::new(Root::of::<StallingTimer>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        // Pressed without a step's settling, which would move the clock
+        // past the timer.
+        let id = app.screen().id(&format!("Stall {n}")).unwrap();
+        app.engine()
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+        let before = app.clock().now();
+        app.pump_until(Instant::now() + Duration::from_secs(2), PumpClock::Fixed)
+            .unwrap();
+        assert_eq!(app.clock().now(), before);
+        app
+    }
+
+    #[test]
+    fn a_clock_move_that_missed_its_deadline_never_moves_the_clock_later() {
+        let mut config = EngineConfig::new(Root::of::<FrameAndAnimation>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+
+        // Stall the engine: a flush's callback runs on its thread.
+        let (release, gate) = crossbeam_channel::bounded::<()>(1);
+        let (entered, stalled) = crossbeam_channel::bounded::<()>(1);
+        app.engine().control().flush(move |_| {
+            let _ = entered.send(());
+            let _ = gate.recv_timeout(Duration::from_secs(30));
+        });
+        stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+        // What the flush sent before it stalled.
+        app.catch_up_until(Instant::now() + Duration::from_millis(100))
+            .unwrap();
+        let before = app.clock().now();
+        let status = app
+            .pump_until(
+                Instant::now() + Duration::from_millis(50),
+                PumpClock::Advance(Duration::from_secs(1)),
+            )
+            .unwrap();
+        assert_eq!(
+            status,
+            PumpStatus::TimedOut,
+            "the stalled engine acknowledged"
+        );
+        assert_eq!(app.clock().now(), before);
+
+        // The engine comes back; the steps after hold the clock still.
+        release.send(()).unwrap();
+        let end = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < end {
+            let slice = end.min(Instant::now() + Duration::from_millis(20));
+            app.pump_until(slice, PumpClock::Fixed).unwrap();
+            assert_eq!(
+                app.clock().now(),
+                before,
+                "a move withdrawn at its deadline moved the clock in a later step"
+            );
+        }
+
+        // The harness goes on: the next move gets there.
+        app.pump_until(
+            Instant::now() + Duration::from_secs(2),
+            PumpClock::Advance(FRAME),
+        )
+        .unwrap();
+        assert_eq!(app.clock().now(), before + FRAME);
+    }
+
+    #[test]
+    fn a_clock_move_already_taken_up_at_its_deadline_finishes_in_its_step() {
+        let mut app = start_stalling(0);
+        let before = app.clock().now();
+        let opener = STALLS[0].open_after(Duration::from_millis(300));
+        let started = Instant::now();
+        let status = app
+            .pump_until(
+                Instant::now() + Duration::from_millis(50),
+                PumpClock::Advance(FRAME),
+            )
+            .unwrap();
+        opener.join().unwrap();
+        assert_eq!(status, PumpStatus::TimedOut);
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "the step returned while its move ran"
+        );
+        assert_eq!(app.clock().now(), before + FRAME);
+
+        let end = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < end {
+            app.pump_until(end, PumpClock::Fixed).unwrap();
+        }
+        assert_eq!(app.clock().now(), before + FRAME);
+    }
+
+    #[test]
+    fn a_clock_move_that_never_finishes_fails_every_later_step() {
+        let mut app = start_stalling(1);
+        app.in_flight_grace = Duration::from_millis(100);
+        let opener = STALLS[1].open_after(Duration::from_millis(500));
+        let err = app
+            .pump_until(
+                Instant::now() + Duration::from_millis(50),
+                PumpClock::Advance(FRAME),
+            )
+            .unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+
+        // Even once the engine finished the move, the run stays failed.
+        opener.join().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let err = app
+            .pump_until(
+                Instant::now() + Duration::from_millis(100),
+                PumpClock::Fixed,
+            )
+            .unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+        assert!(app.press("Stall 1").is_err());
     }
 }
