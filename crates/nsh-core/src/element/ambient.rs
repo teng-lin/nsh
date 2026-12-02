@@ -642,6 +642,11 @@ pub fn dismiss_keyboard() {
     act(Action::Command(crate::ROOT_ID, Command::Blur));
 }
 
+/// Asks the host to exit the app (`Command::ExitApp`).
+pub fn exit_app() {
+    act(Action::Command(crate::ROOT_ID, Command::ExitApp));
+}
+
 /// Animates the layout changes of the next commit (React Native's
 /// `LayoutAnimation.configureNext`).
 pub fn animate_layout(animation: LayoutAnimation) {
