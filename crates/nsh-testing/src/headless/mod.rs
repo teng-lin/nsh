@@ -642,6 +642,10 @@ impl Headless {
     /// outlasts even that leaves the clock untrusted, and every later step
     /// fails (`clock_lost`).
     fn advance_until(&mut self, by: Duration, deadline: Instant) -> Ack {
+        // A lost clock asks no more moves: the step fails at its check.
+        if self.clock_lost.is_some() {
+            return Ack::Timeout;
+        }
         let (tx, rx) = crossbeam_channel::bounded(1);
         let request = self.engine.control().advance_clock(by, move || {
             let _ = tx.send(());
@@ -742,7 +746,7 @@ impl Headless {
             return;
         }
         let end = self.clock.now() + time;
-        while !self.exited && self.clock.now() < end {
+        while !self.exited && self.clock_lost.is_none() && self.clock.now() < end {
             let by = end.saturating_duration_since(self.clock.now()).min(FRAME);
             self.frame(by);
             self.drain();
@@ -7118,5 +7122,10 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("cannot go on"), "{err}");
         assert!(app.press("Stall 1").is_err());
+        // Steps that move the clock fail at once instead of asking again.
+        let started = Instant::now();
+        let err = app.run_for(Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "run_for kept asking");
     }
 }
